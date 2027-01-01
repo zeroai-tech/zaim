@@ -31,7 +31,7 @@ const nextConfig = {
         "form-action 'self' https://claude.ai https://claude.com http://localhost:* http://127.0.0.1:*",
       ].join('; ') },
       { key: 'Content-Security-Policy-Report-Only', value: "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; report-uri https://zai-csp-reports.zeroai.workers.dev/r/zaim" },
-      { key: 'Referrer-Policy', value: 'no-referrer' },
+      { key: 'Referrer-Policy', value: 'same-origin' },
       { key: 'Cache-Control', value: 'no-store' },
     ] }]
   },

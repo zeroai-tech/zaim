@@ -30,7 +30,7 @@ const CSP = [
 
 function page(body: string, status = 200): Response {
   return new Response(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="same-origin">
 <title>Connect to Zaim</title><style>
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f4f4f2;color:#161616;font:16px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;padding:20px}
 main{width:100%;max-width:420px;background:#fff;border:1px solid #e2e2e2;border-radius:16px;padding:28px}
@@ -44,7 +44,7 @@ fieldset{border:1px solid #e2e2e2;border-radius:12px;padding:10px 14px;margin:18
     status,
     headers: {
       'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': CSP,
-      'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff',
+      'x-frame-options': 'DENY', 'referrer-policy': 'same-origin', 'x-content-type-options': 'nosniff',
     },
   })
 }
@@ -100,8 +100,12 @@ export async function GET(req: Request) {
 }
 
 export async function POST(req: Request) {
-  // The form can only be submitted from this page.
-  if (req.headers.get('origin') !== origin()) return fail('This sign-in form was submitted from somewhere else.')
+  // The form can only be submitted from this page. Browsers may send
+  // `Origin: null` (Safari does under some referrer policies), so a same-origin
+  // Sec-Fetch-Site also counts; any other site is refused.
+  const o = req.headers.get('origin'), site = req.headers.get('sec-fetch-site')
+  const sameSite = o === origin() || ((!o || o === 'null') && (site === 'same-origin' || site === null))
+  if (!sameSite || (site && site !== 'same-origin' && site !== 'none')) return fail('This sign-in form was submitted from somewhere else.')
   const f = new URLSearchParams(await req.text())
   const r = verify<AuthReq>(f.get('req'), 'authreq')
   if (!r || r.exp < Date.now()) return fail('This sign-in page expired. Go back to the app and connect again.')
