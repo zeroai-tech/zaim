@@ -198,7 +198,7 @@ export async function createGrant(c: CodeData, ip: string | null): Promise<Token
   return t.out
 }
 
-type GrantRow = { id: string; email: string; cred: string; scopes: string; client_hash: string; created_at: number; refresh_exp: number; revoked_at: number | null }
+type GrantRow = { id: string; email: string; cred: string; scopes: string; client_hash: string; created_at: number; refresh_exp: number; revoked_at: number | null; prev_refresh_hash: string | null }
 
 async function revokeGrant(id: string, email: string, why: string, ip: string | null) {
   await (await db()).run('UPDATE oauth_grants SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL', [Date.now(), id])
@@ -221,6 +221,13 @@ export async function refreshGrant(refresh: string, clientHash: string, ip: stri
     return null
   }
   if (g.revoked_at || g.client_hash !== clientHash || g.refresh_exp < now || g.created_at + GRANT_MAX_AGE < now) return null
+  // Record the token as spent BEFORE rotating, together with the grant's older
+  // remembered token (grants made before this table only kept that one). If
+  // this write fails the request fails (HTTP 500) and the token stays current,
+  // so the client's retry works and no history is ever lost. Idempotent.
+  const remember = 'INSERT INTO oauth_used_refresh (hash,grant_id,used_at) VALUES ($1,$2,$3) ON CONFLICT(hash) DO NOTHING'
+  if (g.prev_refresh_hash) await d.run(remember, [g.prev_refresh_hash, g.id, now])
+  await d.run(remember, [h, g.id, now])
   const scopes = g.scopes.split(' ').filter(Boolean)
   const t = newTokens(scopes)
   // Rotate with compare-and-swap on the current token: only one request can
@@ -235,9 +242,6 @@ export async function refreshGrant(refresh: string, clientHash: string, ip: stri
     await revokeGrant(g.id, g.email, 'refresh token used twice at once', ip)
     return null
   }
-  // Remember the spent token for the grant's life. Best effort: if this write
-  // fails the token is still no longer current, so it cannot be used again.
-  await d.run('INSERT INTO oauth_used_refresh (hash,grant_id,used_at) VALUES ($1,$2,$3)', [h, g.id, now]).catch(() => {})
   return t.out
 }
 
