@@ -88,6 +88,10 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS idx_oauth_refresh ON oauth_grants(refresh_hash)`,
   `CREATE INDEX IF NOT EXISTS idx_oauth_prev ON oauth_grants(prev_refresh_hash)`,
   `CREATE TABLE IF NOT EXISTS oauth_codes (code_hash TEXT PRIMARY KEY, data TEXT NOT NULL, exp BIGINT NOT NULL)`,
+  // Every refresh token ever spent, for the life of its grant: one coming back
+  // means a copy exists, and the whole grant is revoked. The primary key also
+  // makes spending a token atomic (a second concurrent spend fails to insert).
+  `CREATE TABLE IF NOT EXISTS oauth_used_refresh (hash TEXT PRIMARY KEY, grant_id TEXT NOT NULL, used_at BIGINT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS oauth_attempts (k TEXT PRIMARY KEY, n INTEGER NOT NULL, reset_at BIGINT NOT NULL)`,
 ]
 
