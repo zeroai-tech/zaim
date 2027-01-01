@@ -33,6 +33,12 @@ function unauthorized(reason: 'missing' | 'invalid') {
 }
 
 async function scopesFor(token: string): Promise<string[] | null | false> {
+  // A token issued by the mail server itself: the mail routes hand it to IMAP,
+  // which decides whether it is valid (lib/resolve.ts). Unrestricted, as before.
+  if (token.startsWith('stalwart ')) {
+    const [, email, t] = token.split(' ')
+    return email && t ? null : false
+  }
   if (token.startsWith('zat_')) {
     const g = await accountForAccessToken(token).catch(() => null)
     return g ? g.scopes : false

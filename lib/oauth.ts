@@ -110,16 +110,16 @@ export function pkceOk(verifier: string, challenge: string): boolean {
 // Our mail server bans an IP after repeated bad passwords, and every Zaim
 // sign-in comes from the same few Vercel IPs, so guessing must stop here.
 export async function rateLimited(key: string, max: number, windowMs: number): Promise<boolean> {
-  const d = await db(), now = Date.now(), k = sha256(key)
-  const row = await d.get<{ n: number; reset_at: number }>('SELECT n, reset_at FROM oauth_attempts WHERE k = $1', [k])
-  if (!row || row.reset_at < now) {
-    await d.run('DELETE FROM oauth_attempts WHERE k = $1', [k])
-    await d.run('INSERT INTO oauth_attempts (k,n,reset_at) VALUES ($1,$2,$3)', [k, 1, now + windowMs])
-    return false
-  }
-  if (row.n >= max) return true
-  await d.run('UPDATE oauth_attempts SET n = n + 1 WHERE k = $1', [k])
-  return false
+  // One statement creates, resets or increments the counter and returns the new
+  // count, so parallel attempts cannot all see "below the limit".
+  const now = Date.now(), reset = now + windowMs
+  const row = await (await db()).get<{ n: number }>(
+    `INSERT INTO oauth_attempts (k,n,reset_at) VALUES ($1,1,$2)
+     ON CONFLICT(k) DO UPDATE SET
+       n = CASE WHEN oauth_attempts.reset_at < $3 THEN 1 ELSE oauth_attempts.n + 1 END,
+       reset_at = CASE WHEN oauth_attempts.reset_at < $4 THEN $5 ELSE oauth_attempts.reset_at END
+     RETURNING n`, [sha256(key), reset, now, now, reset])
+  return !row || Number(row.n) > max
 }
 export async function clearAttempts(key: string) {
   await (await db()).run('DELETE FROM oauth_attempts WHERE k = $1', [sha256(key)])
@@ -188,6 +188,7 @@ function newTokens(scopes: string[]) {
 
 export async function createGrant(c: CodeData, ip: string | null): Promise<TokenSet> {
   const t = newTokens(c.scopes), gid = crypto.randomUUID(), now = Date.now()
+  await (await db()).run('DELETE FROM oauth_used_refresh WHERE used_at < $1', [now - GRANT_MAX_AGE - 864e5])
   await (await db()).run(
     `INSERT INTO oauth_grants (id,email,cred,scopes,client_hash,client_name,redirect_host,access_hash,access_exp,refresh_hash,refresh_exp,created_at,last_used)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
@@ -199,20 +200,33 @@ export async function createGrant(c: CodeData, ip: string | null): Promise<Token
 
 type GrantRow = { id: string; email: string; cred: string; scopes: string; client_hash: string; created_at: number; refresh_exp: number; revoked_at: number | null }
 
+async function revokeGrant(id: string, email: string, why: string, ip: string | null) {
+  await (await db()).run('UPDATE oauth_grants SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL', [Date.now(), id])
+  void audit('oauth-refresh-replay', email, `grant ${id} revoked: ${why}`, ip)
+}
+
 export async function refreshGrant(refresh: string, clientHash: string, ip: string | null):
   Promise<TokenSet | null> {
   const d = await db(), h = sha256(refresh), now = Date.now()
   const g = await d.get<GrantRow>('SELECT * FROM oauth_grants WHERE refresh_hash = $1', [h])
   if (!g) {
-    // An already-rotated refresh token came back: someone kept a copy. Kill the grant.
-    const stolen = await d.get<{ id: string; email: string }>('SELECT id, email FROM oauth_grants WHERE prev_refresh_hash = $1 AND revoked_at IS NULL', [h])
-    if (stolen) {
-      await d.run('UPDATE oauth_grants SET revoked_at = $1 WHERE id = $2', [now, stolen.id])
-      void audit('oauth-refresh-replay', stolen.email, `grant ${stolen.id} revoked`, ip)
+    // A spent refresh token came back (any earlier one, not just the last): someone kept a copy.
+    const used = await d.get<{ grant_id: string }>('SELECT grant_id FROM oauth_used_refresh WHERE hash = $1', [h])
+    if (used) {
+      const owner = await d.get<{ email: string }>('SELECT email FROM oauth_grants WHERE id = $1', [used.grant_id])
+      await revokeGrant(used.grant_id, owner?.email || '', 'spent refresh token reused', ip)
     }
     return null
   }
   if (g.revoked_at || g.client_hash !== clientHash || g.refresh_exp < now || g.created_at + GRANT_MAX_AGE < now) return null
+  // Spend the token. The primary key makes this atomic: if two requests race,
+  // the second insert fails and is treated as a replay.
+  try {
+    await d.run('INSERT INTO oauth_used_refresh (hash,grant_id,used_at) VALUES ($1,$2,$3)', [h, g.id, now])
+  } catch {
+    await revokeGrant(g.id, g.email, 'refresh token used twice at once', ip)
+    return null
+  }
   const scopes = g.scopes.split(' ').filter(Boolean)
   const t = newTokens(scopes)
   await d.run(

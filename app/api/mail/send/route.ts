@@ -1,6 +1,16 @@
 import { cacheScope, deleteLocalDraft } from '@/lib/offline-store'
 import { json } from '@/lib/auth'
 import { resolveForRequest } from '@/lib/resolve'
+
+// Sending may remove the draft it came from, but a caller that is not allowed to
+// delete mail must not be able to name any other message: only a message in a
+// Drafts folder, and only by a caller with delete rights may it be anywhere.
+function mayCleanUp(scopes: string[] | null | undefined, mailbox: string): boolean {
+  if (!scopes) return true // signed-in person or a full-access key
+  const s = scopes.map((x) => x.toLowerCase())
+  if (s.includes('*') || s.includes('all') || s.includes('mail.manage') || s.includes('mail.delete')) return true
+  return /(^|[./])drafts?$/i.test(mailbox.trim())
+}
 import { sendMail, appendToSent, deleteMessage } from '@/lib/mail'
 import { discardUploads, resolveAttachments } from '@/lib/uploads'
 
@@ -33,7 +43,8 @@ export async function POST(req: Request) {
     // attachment already having eaten into the budget for the send itself.
     const [sentResult, draftResult] = await Promise.allSettled([
       body.saveToSent !== false ? appendToSent(r.ctx.account, raw) : Promise.resolve(),
-      body.draft?.uid && body.draft?.mailbox ? deleteMessage(r.ctx.account, String(body.draft.mailbox), Number(body.draft.uid)) : Promise.resolve(),
+      body.draft?.uid && body.draft?.mailbox && mayCleanUp(r.ctx.scopes, String(body.draft.mailbox))
+        ? deleteMessage(r.ctx.account, String(body.draft.mailbox), Number(body.draft.uid)) : Promise.resolve(),
       discardUploads(r.ctx.account, uploads),
     ])
     let sentWarning: string | undefined

@@ -11,11 +11,13 @@ import { accountForAccessToken } from './oauth'
 // Which permission each agent-reachable route needs. A scoped caller (an OAuth
 // token from the Claude connector, or a per-user key with scopes) may reach only
 // these, and only with the matching scope. Anything not listed is refused.
-function requiredScope(req: Request): string | null {
+function requiredScope(req: Request): string | string[] | null {
   const { pathname } = new URL(req.url)
   const m = req.method.toUpperCase()
   if (m === 'GET' && (/^\/api\/mail\/(list|folders|attachment|attachments\/search)$/.test(pathname) || /^\/api\/mail\/message\/\d+$/.test(pathname))) return 'mail.read'
   if (m === 'POST' && pathname === '/api/mail/draft') return 'mail.draft'
+  // Large attachments are staged here before a draft or a send.
+  if (m === 'POST' && pathname === '/api/mail/upload') return ['mail.draft', 'mail.send']
   if (m === 'POST' && pathname === '/api/mail/send') return 'mail.send'
   if (m === 'DELETE' && /^\/api\/mail\/message\/\d+$/.test(pathname)) return 'mail.delete'
   return null
@@ -25,7 +27,8 @@ function scopeAllows(scopes: string[], req: Request): boolean {
   if (s.includes('*') || s.includes('all') || s.includes('mail.manage')) return true // full-access key
   const need = requiredScope(req)
   if (!need) return false
-  return s.includes(need) || (need === 'mail.read' && s.includes('mail.search'))
+  const needs = Array.isArray(need) ? need : [need]
+  return needs.some((n) => s.includes(n)) || (needs.includes('mail.read') && s.includes('mail.search'))
 }
 const denied = { ok: false as const, status: 403, error: 'This token does not allow that action.' }
 
