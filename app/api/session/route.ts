@@ -4,6 +4,7 @@ import { isConfigured } from '@/lib/config'
 import { userIdFromReq } from '@/lib/session'
 import { resolveAccount, findByApiKey } from '@/lib/store'
 import { mailboxFromReq } from '@/lib/mailbox-session'
+import { accountForAccessToken } from '@/lib/oauth'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -35,6 +36,11 @@ export async function GET(req: Request) {
   if (provided.startsWith('stalwart ')) {
     const [, email, token] = provided.split(' ')
     return json({ authed: !!(email && token), configured: !!(email && token), via: 'mail-server token', email })
+  }
+
+  if (provided.startsWith('zat_')) {
+    const g = await accountForAccessToken(provided).catch(() => null)
+    return g ? json({ authed: true, configured: true, via: 'oauth', email: g.email, scopes: g.scopes }) : json({ authed: false, configured: false })
   }
 
   const owner = await findByApiKey(provided)

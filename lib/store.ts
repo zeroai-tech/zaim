@@ -47,7 +47,7 @@ const NO_STORE = !PG_URL && !useD1 && !!process.env.VERCEL
 export const storeAvailable = () => !NO_STORE
 
 type Params = readonly unknown[]
-interface Driver {
+export interface Driver {
   run(sql: string, p?: Params): Promise<void>
   get<T>(sql: string, p?: Params): Promise<T | undefined>
   all<T>(sql: string, p?: Params): Promise<T[]>
@@ -77,6 +77,18 @@ const SCHEMA = [
      id TEXT PRIMARY KEY, at BIGINT NOT NULL, actor TEXT, action TEXT NOT NULL,
      detail TEXT, ip TEXT)`,
   `CREATE INDEX IF NOT EXISTS idx_audit_at ON audit(at)`,
+  // OAuth for the remote MCP connector (lib/oauth.ts). Tokens are stored only
+  // as SHA-256 hashes; the mailbox credential is AES-256-GCM encrypted.
+  `CREATE TABLE IF NOT EXISTS oauth_grants (
+     id TEXT PRIMARY KEY, email TEXT NOT NULL, cred TEXT NOT NULL, scopes TEXT NOT NULL,
+     client_hash TEXT NOT NULL, client_name TEXT, redirect_host TEXT,
+     access_hash TEXT, access_exp BIGINT, refresh_hash TEXT, refresh_exp BIGINT, prev_refresh_hash TEXT,
+     created_at BIGINT NOT NULL, last_used BIGINT, revoked_at BIGINT)`,
+  `CREATE INDEX IF NOT EXISTS idx_oauth_access ON oauth_grants(access_hash)`,
+  `CREATE INDEX IF NOT EXISTS idx_oauth_refresh ON oauth_grants(refresh_hash)`,
+  `CREATE INDEX IF NOT EXISTS idx_oauth_prev ON oauth_grants(prev_refresh_hash)`,
+  `CREATE TABLE IF NOT EXISTS oauth_codes (code_hash TEXT PRIMARY KEY, data TEXT NOT NULL, exp BIGINT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS oauth_attempts (k TEXT PRIMARY KEY, n INTEGER NOT NULL, reset_at BIGINT NOT NULL)`,
 ]
 
 // Additive, idempotent migrations for databases created before a column existed.
@@ -167,6 +179,10 @@ const ready = (): Promise<Driver> => {
 }
 
 const id = () => crypto.randomUUID()
+
+// Raw driver for modules that keep their own tables (lib/oauth.ts).
+export const db = (): Promise<Driver> => ready()
+export const hasStore = (): boolean => !NO_STORE
 
 // Diagnostic: confirm the DB is reachable + report which backend is active.
 export async function dbPing(): Promise<{ backend: 'postgres' | 'sqlite' | 'd1' | 'none' }> {

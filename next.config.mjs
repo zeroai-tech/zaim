@@ -22,6 +22,17 @@ const nextConfig = {
         "connect-src 'self'", "frame-src 'self' about: data: blob:", "worker-src 'self' blob:",
         "report-uri https://zai-csp-reports.zeroai.workers.dev/r/zaim",
       ].join('; ') },
+    ] },
+    // The connector sign-in page (app/oauth/authorize) sends the browser back
+    // to Claude, so its form may post to Claude's callback. It runs no script.
+    { source: '/oauth/:path*', headers: [
+      { key: 'Content-Security-Policy', value: [
+        "default-src 'none'", "style-src 'unsafe-inline'", "img-src 'self' data:", "frame-ancestors 'none'", "base-uri 'none'",
+        "form-action 'self' https://claude.ai https://claude.com http://localhost:* http://127.0.0.1:*",
+      ].join('; ') },
+      { key: 'Content-Security-Policy-Report-Only', value: "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; report-uri https://zai-csp-reports.zeroai.workers.dev/r/zaim" },
+      { key: 'Referrer-Policy', value: 'no-referrer' },
+      { key: 'Cache-Control', value: 'no-store' },
     ] }]
   },
 }

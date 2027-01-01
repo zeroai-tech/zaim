@@ -1,126 +1,96 @@
 import { ZaimApiClient, handleMcpRequest, makeErrorResponse } from '@/lib/mcp/index.mjs'
-import { findByApiKey } from '@/lib/store'
+import { findByApiKey, audit } from '@/lib/store'
 import { apiKey } from '@/lib/auth'
+import { accountForAccessToken, resourceMetadataUrl, origin, DEFAULT_SCOPES } from '@/lib/oauth'
 import crypto from 'node:crypto'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
+export const maxDuration = 60
 
-function corsHeaders(extra: Record<string, string> = {}) {
-  return {
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type, Mcp-Session-Id, Accept',
-    ...extra,
-  }
+// ─────────────────────────────────────────────────────────────────────────────
+//  Remote MCP endpoint (Streamable HTTP, JSON responses).
+//
+//  Auth is a Bearer header only, never a URL parameter (URLs end up in logs).
+//  Accepted: an OAuth access token from the Claude connector sign-in
+//  (zat_…, see lib/oauth.ts), or a Zaim agent key. Anything else gets a 401
+//  pointing at the OAuth metadata, which is how Claude starts the sign-in.
+//  Claude calls this server-to-server, so there is no browser CORS to allow.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const MAX_BODY = 256 * 1024
+
+const base = (extra: Record<string, string> = {}) => ({
+  'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...extra,
+})
+const jsonRes = (body: unknown, status = 200, extra: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), { status, headers: base({ 'content-type': 'application/json', ...extra }) })
+
+function unauthorized(reason: 'missing' | 'invalid') {
+  const challenge = `Bearer resource_metadata="${resourceMetadataUrl()}", scope="${DEFAULT_SCOPES.join(' ')}"` +
+    (reason === 'invalid' ? ', error="invalid_token", error_description="The access token is invalid or expired"' : '')
+  return jsonRes(makeErrorResponse(null, -32001, 'Unauthorized: sign in to Zaim to use this connector.'), 401, { 'www-authenticate': challenge })
 }
 
-export async function OPTIONS() {
-  return new Response(null, { status: 204, headers: corsHeaders() })
+async function scopesFor(token: string): Promise<string[] | null | false> {
+  if (token.startsWith('zat_')) {
+    const g = await accountForAccessToken(token).catch(() => null)
+    return g ? g.scopes : false
+  }
+  const owner = await findByApiKey(token).catch(() => null)
+  if (owner) return owner.scopes
+  const serverKey = apiKey()
+  if (serverKey && token.length === serverKey.length && crypto.timingSafeEqual(Buffer.from(token), Buffer.from(serverKey))) {
+    return process.env.ZAIM_SCOPES ? process.env.ZAIM_SCOPES.split(',').map((s) => s.trim()).filter(Boolean) : null
+  }
+  return false
 }
 
 export async function GET(req: Request) {
-  const url = new URL(req.url)
-  // Health check query
-  if (url.searchParams.get('health') === '1') {
-    return new Response(JSON.stringify({ status: 'ok', service: 'zaim-mcp' }), {
-      status: 200,
-      headers: corsHeaders({ 'content-type': 'application/json' }),
-    })
-  }
-
-  // SSE handshake
-  const stream = new ReadableStream({
-    start(controller) {
-      const encoder = new TextEncoder()
-      controller.enqueue(encoder.encode(`event: endpoint\ndata: ${JSON.stringify({ endpoint: '/api/mcp' })}\n\n`))
-      controller.close()
-    },
-  })
-
-  return new Response(stream, {
-    status: 200,
-    headers: corsHeaders({
-      'content-type': 'text/event-stream',
-      'cache-control': 'no-cache',
-      connection: 'keep-alive',
-    }),
-  })
+  if (new URL(req.url).searchParams.get('health') === '1') return jsonRes({ status: 'ok', service: 'zaim-mcp' })
+  // No server-initiated stream: every answer comes back on its POST.
+  return new Response(null, { status: 405, headers: base({ allow: 'POST' }) })
 }
+export const DELETE = () => new Response(null, { status: 405, headers: base({ allow: 'POST' }) })
 
 export async function POST(req: Request) {
-  const url = new URL(req.url)
   const auth = req.headers.get('authorization') || ''
-  const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : ''
-  const token = bearer || url.searchParams.get('key') || url.searchParams.get('token') || url.searchParams.get('api_key') || ''
+  const token = /^Bearer /i.test(auth) ? auth.slice(7).trim() : ''
+  if (!token) return unauthorized('missing')
+  if (token.length > 512) return unauthorized('invalid')
 
-  if (!token) {
-    return new Response(
-      JSON.stringify(
-        makeErrorResponse(null, -32000, 'Unauthorized: Missing `Authorization: Bearer <ZAIM_API_KEY>` header or `?key=<ZAIM_API_KEY>` parameter.')
-      ),
-      {
-        status: 401,
-        headers: corsHeaders({
-          'content-type': 'application/json',
-          'WWW-Authenticate': 'Bearer error="invalid_token", error_description="Missing API key"',
-        }),
-      }
-    )
-  }
+  const scopes = await scopesFor(token)
+  if (scopes === false) return unauthorized('invalid')
+
+  const len = Number(req.headers.get('content-length') || 0)
+  if (len > MAX_BODY) return jsonRes(makeErrorResponse(null, -32600, 'Request too large.'), 413)
+  const text = await req.text()
+  if (text.length > MAX_BODY) return jsonRes(makeErrorResponse(null, -32600, 'Request too large.'), 413)
 
   let body: any
-  try {
-    body = await req.json()
-  } catch {
-    return new Response(
-      JSON.stringify(makeErrorResponse(null, -32700, 'Parse error: Malformed JSON.')),
-      { status: 400, headers: corsHeaders({ 'content-type': 'application/json' }) }
-    )
+  try { body = JSON.parse(text) } catch {
+    return jsonRes(makeErrorResponse(null, -32700, 'Parse error: Malformed JSON.'), 400)
   }
-
+  if (Array.isArray(body)) return jsonRes(makeErrorResponse(null, -32600, 'Batch requests are not supported.'), 400)
   if (!body || typeof body !== 'object' || !body.method) {
-    return new Response(
-      JSON.stringify(makeErrorResponse(body?.id ?? null, -32600, 'Invalid Request: Missing `method`.')),
-      { status: 400, headers: corsHeaders({ 'content-type': 'application/json' }) }
-    )
+    return jsonRes(makeErrorResponse(body?.id ?? null, -32600, 'Invalid Request: Missing `method`.'), 400)
   }
 
-  // Resolve scopes for this key
-  let scopes: string[] | null = null
-  const owner = await findByApiKey(token)
-  if (owner) {
-    scopes = owner.scopes
-  } else {
-    const serverKey = apiKey()
-    if (serverKey && token.length === serverKey.length && crypto.timingSafeEqual(Buffer.from(token), Buffer.from(serverKey))) {
-      scopes = process.env.ZAIM_SCOPES ? process.env.ZAIM_SCOPES.split(',').map((s) => s.trim()).filter(Boolean) : null
-    }
-  }
+  // Tools call Zaim's own mail API with the same token. The base URL comes
+  // from configuration, never from the Host header, so the token can't be
+  // sent anywhere else.
+  const client = new ZaimApiClient({ baseUrl: process.env.ZAIM_INTERNAL_URL || origin() })
 
-  const client = new ZaimApiClient({
-    baseUrl: `${url.protocol}//${url.host}`,
-  })
-
-  const context = {
-    client,
-    authToken: token,
-    scopes,
+  if (body.method === 'tools/call' && token.startsWith('zat_')) {
+    void audit('mcp-tool', null, String(body.params?.name || '').slice(0, 40), (req.headers.get('x-forwarded-for') || '').split(',')[0].trim() || null)
   }
 
   try {
-    const response = await handleMcpRequest(body, context)
-    if (response == null) {
-      return new Response(null, { status: 204, headers: corsHeaders() })
-    }
-    return new Response(JSON.stringify(response), {
-      status: 200,
-      headers: corsHeaders({ 'content-type': 'application/json' }),
-    })
+    const response = await handleMcpRequest(body, { client, authToken: token, scopes })
+    if (response == null) return new Response(null, { status: 202, headers: base() })
+    return jsonRes(response)
   } catch (err: any) {
-    return new Response(
-      JSON.stringify(makeErrorResponse(body.id ?? null, -32603, `Internal server error: ${err.message}`)),
-      { status: 500, headers: corsHeaders({ 'content-type': 'application/json' }) }
-    )
+    console.error('[mcp] request failed:', err?.message)
+    return jsonRes(makeErrorResponse(body.id ?? null, -32603, 'Internal server error.'), 500)
   }
 }
