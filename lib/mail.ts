@@ -211,18 +211,37 @@ export interface SendInput { to: string; subject: string; html?: string; text?: 
 
 // Build the full raw MIME once, so the exact same bytes we send can also be
 // saved to the Sent folder.
+// Request bodies are JSON, so a caller could send {"path": "/etc/..."} or
+// {"href": "http://..."} where text is expected, and nodemailer would read that
+// file or fetch that URL into the message. Only plain strings get through, and
+// file and URL access are switched off in the composer as well (review 2027-01-01).
+const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined)
+function plainHeaders(h: unknown): Record<string, string> | undefined {
+  if (!h || typeof h !== 'object' || Array.isArray(h)) return undefined
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(h as Record<string, unknown>)) if (typeof v === 'string') out[k] = v
+  return out
+}
+
 export function buildRaw(account: MailAccount, input: SendInput): Promise<Buffer> {
   const { from, replyTo } = account
+  const html = str(input.html), text = str(input.text)
+  const attachments = Array.isArray(input.attachments) ? input.attachments : []
+  if (attachments.some((a) => !a || typeof a.content !== 'string')) {
+    return Promise.reject(new Error('Attachment content must be base64 text.'))
+  }
   const mc = new MailComposer({
     from: `"${from.name}" <${from.email}>`,
-    to: input.to, cc: input.cc, bcc: input.bcc,
-    replyTo: input.replyTo || replyTo,
-    subject: input.subject,
-    html: input.html, text: input.text || (input.html ? undefined : ''),
-    headers: input.headers,
-    attachments: (input.attachments || []).map((a) => ({
-      filename: a.filename, content: a.content, encoding: a.encoding || 'base64', contentType: a.contentType,
+    to: str(input.to), cc: str(input.cc), bcc: str(input.bcc),
+    replyTo: str(input.replyTo) || replyTo,
+    subject: str(input.subject),
+    html, text: text || (html ? undefined : ''),
+    headers: plainHeaders(input.headers),
+    attachments: attachments.map((a) => ({
+      filename: str(a.filename), content: a.content, encoding: str(a.encoding) || 'base64', contentType: str(a.contentType),
     })),
+    disableFileAccess: true,
+    disableUrlAccess: true,
   })
   return new Promise((resolve, reject) => mc.compile().build((e: Error | null, msg: Buffer) => (e ? reject(e) : resolve(msg))))
 }

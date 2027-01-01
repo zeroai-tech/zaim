@@ -211,7 +211,9 @@ export async function refreshGrant(refresh: string, clientHash: string, ip: stri
   const g = await d.get<GrantRow>('SELECT * FROM oauth_grants WHERE refresh_hash = $1', [h])
   if (!g) {
     // A spent refresh token came back (any earlier one, not just the last): someone kept a copy.
+    // Grants made before the spent-token table existed only remember their last token.
     const used = await d.get<{ grant_id: string }>('SELECT grant_id FROM oauth_used_refresh WHERE hash = $1', [h])
+      ?? await d.get<{ grant_id: string }>('SELECT id AS grant_id FROM oauth_grants WHERE prev_refresh_hash = $1', [h])
     if (used) {
       const owner = await d.get<{ email: string }>('SELECT email FROM oauth_grants WHERE id = $1', [used.grant_id])
       await revokeGrant(used.grant_id, owner?.email || '', 'spent refresh token reused', ip)
@@ -219,19 +221,23 @@ export async function refreshGrant(refresh: string, clientHash: string, ip: stri
     return null
   }
   if (g.revoked_at || g.client_hash !== clientHash || g.refresh_exp < now || g.created_at + GRANT_MAX_AGE < now) return null
-  // Spend the token. The primary key makes this atomic: if two requests race,
-  // the second insert fails and is treated as a replay.
-  try {
-    await d.run('INSERT INTO oauth_used_refresh (hash,grant_id,used_at) VALUES ($1,$2,$3)', [h, g.id, now])
-  } catch {
+  const scopes = g.scopes.split(' ').filter(Boolean)
+  const t = newTokens(scopes)
+  // Rotate with compare-and-swap on the current token: only one request can
+  // move the grant off this token. A database error throws (HTTP 500) and
+  // leaves the token current, so the client's retry still works.
+  const moved = await d.get<{ id: string }>(
+    `UPDATE oauth_grants SET access_hash=$1, access_exp=$2, refresh_hash=$3, refresh_exp=$4, prev_refresh_hash=$5, last_used=$6
+     WHERE id=$7 AND refresh_hash=$8 AND revoked_at IS NULL RETURNING id`,
+    [sha256(t.access), t.accessExp, sha256(t.refresh), t.refreshExp, h, now, g.id, h])
+  if (!moved) {
+    // Another request spent this token a moment ago: treat it as a replay.
     await revokeGrant(g.id, g.email, 'refresh token used twice at once', ip)
     return null
   }
-  const scopes = g.scopes.split(' ').filter(Boolean)
-  const t = newTokens(scopes)
-  await d.run(
-    'UPDATE oauth_grants SET access_hash=$1, access_exp=$2, refresh_hash=$3, refresh_exp=$4, prev_refresh_hash=$5, last_used=$6 WHERE id=$7 AND refresh_hash=$8',
-    [sha256(t.access), t.accessExp, sha256(t.refresh), t.refreshExp, h, now, g.id, h])
+  // Remember the spent token for the grant's life. Best effort: if this write
+  // fails the token is still no longer current, so it cannot be used again.
+  await d.run('INSERT INTO oauth_used_refresh (hash,grant_id,used_at) VALUES ($1,$2,$3)', [h, g.id, now]).catch(() => {})
   return t.out
 }
 

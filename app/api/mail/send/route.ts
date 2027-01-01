@@ -3,15 +3,17 @@ import { json } from '@/lib/auth'
 import { resolveForRequest } from '@/lib/resolve'
 
 // Sending may remove the draft it came from, but a caller that is not allowed to
-// delete mail must not be able to name any other message: only a message in a
-// Drafts folder, and only by a caller with delete rights may it be anywhere.
-function mayCleanUp(scopes: string[] | null | undefined, mailbox: string): boolean {
+// delete mail must not be able to name any other message. Such a caller may
+// only clean up in the account's real Drafts folder, resolved the same way
+// saveDraft() picks it (IMAP special-use first), compared exactly.
+async function mayCleanUp(account: Parameters<typeof listFolders>[0], scopes: string[] | null | undefined, mailbox: string): Promise<boolean> {
   if (!scopes) return true // signed-in person or a full-access key
   const s = scopes.map((x) => x.toLowerCase())
   if (s.includes('*') || s.includes('all') || s.includes('mail.manage') || s.includes('mail.delete')) return true
-  return /(^|[./])drafts?$/i.test(mailbox.trim())
+  const drafts = (await listFolders(account).catch(() => [])).find((f) => f.key === 'drafts')?.path
+  return !!drafts && mailbox === drafts
 }
-import { sendMail, appendToSent, deleteMessage } from '@/lib/mail'
+import { sendMail, appendToSent, deleteMessage, listFolders } from '@/lib/mail'
 import { discardUploads, resolveAttachments } from '@/lib/uploads'
 
 export const runtime = 'nodejs'
@@ -41,10 +43,11 @@ export async function POST(req: Request) {
     // wall-clock time (which is what the platform's patience is measured
     // against) doesn't just keep stacking up, especially with a large
     // attachment already having eaten into the budget for the send itself.
+    const wantsCleanup = !!(body.draft?.uid && body.draft?.mailbox)
+    const cleanup = wantsCleanup && await mayCleanUp(r.ctx.account, r.ctx.scopes, String(body.draft!.mailbox))
     const [sentResult, draftResult] = await Promise.allSettled([
       body.saveToSent !== false ? appendToSent(r.ctx.account, raw) : Promise.resolve(),
-      body.draft?.uid && body.draft?.mailbox && mayCleanUp(r.ctx.scopes, String(body.draft.mailbox))
-        ? deleteMessage(r.ctx.account, String(body.draft.mailbox), Number(body.draft.uid)) : Promise.resolve(),
+      cleanup ? deleteMessage(r.ctx.account, String(body.draft!.mailbox), Number(body.draft!.uid)) : Promise.resolve(),
       discardUploads(r.ctx.account, uploads),
     ])
     let sentWarning: string | undefined
@@ -52,7 +55,8 @@ export async function POST(req: Request) {
       sentWarning = 'Sent, but could not save a copy to Sent.'
       console.error('[mail/send] appendToSent failed:', (sentResult.reason as Error)?.message)
     }
-    let draftWarning: string | undefined
+    let draftWarning: string | undefined = wantsCleanup && !cleanup
+      ? 'Sent, but the original draft was not removed: this connection may only remove drafts from the Drafts folder.' : undefined
     if (draftResult.status === 'rejected') {
       draftWarning = 'Sent, but could not remove the original draft.'
       console.error('[mail/send] deleteMessage (draft cleanup) failed:', (draftResult.reason as Error)?.message)
